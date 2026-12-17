@@ -251,7 +251,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
   <div class="container">
     <div class="preview-card">
       <div class="preview-tag">NOW PREVIEWING</div>
-      <video id="player" controls playsinline webkit-playsinline></video>
+      <video id="player" controls playsinline webkit-playsinline preload="metadata" x-webkit-airplay="allow"></video>
       <div class="now-title" id="nowTitle">Ready to play music</div>
       <div class="status-text" id="statusLabel">Search a track or tap Trending to begin</div>
     </div>
@@ -361,7 +361,36 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       const player = document.getElementById('player');
 
       nowTitle.textContent = track.title;
-      status.textContent = 'Loading stream...';
+      status.textContent = 'Preparing video for iPhone...';
+
+      // Reset the previous media pipeline before assigning a new source.
+      player.pause();
+      player.removeAttribute('src');
+      player.load();
+
+      // Safari may reject play() after an awaited network request because the
+      // original tap is no longer an active user gesture. Load first and let
+      // the user start playback with the native video controls.
+      player.onerror = () => {
+        const mediaError = player.error;
+        const messages = {
+          1: 'Playback was cancelled.',
+          2: 'Network error while loading the video.',
+          3: 'This video codec is not supported by this iPhone.',
+          4: 'Safari cannot open this video stream.'
+        };
+        status.textContent = 'Playback error: ' +
+          (mediaError ? (messages[mediaError.code] || 'Unknown media error.') : 'Video could not be loaded.');
+      };
+      player.onloadedmetadata = () => {
+        status.textContent = 'Video ready. Tap Play in the video controls.';
+      };
+      player.onplaying = () => {
+        status.textContent = 'Now playing: ' + track.title;
+      };
+      player.onwaiting = () => {
+        status.textContent = 'Buffering video...';
+      };
 
       recentTracks = [track, ...recentTracks.filter(t => t.id !== track.id)].slice(0, 30);
       localStorage.setItem('weplayer_recent', JSON.stringify(recentTracks));
@@ -369,15 +398,14 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       try {
         const res = await fetch('/api/stream?url=' + encodeURIComponent(track.url));
         const data = await res.json();
-        if (data.error) {
-          status.textContent = 'Playback error: ' + data.error;
+        if (!res.ok || data.error || !data.stream_url) {
+          status.textContent = 'Playback error: ' + (data.error || 'No playable stream returned.');
           return;
         }
+
         player.src = data.stream_url;
-        player.play().catch(() => {
-          status.textContent = 'Tap the Play button on the video box above to start';
-        });
-        status.textContent = 'Now playing: ' + track.title;
+        player.load();
+        status.textContent = 'Stream loaded. Tap Play in the video controls.';
       } catch (e) {
         status.textContent = 'Stream error: ' + e.message;
       }
@@ -456,21 +484,57 @@ def api_stream():
     ydl_opts = {
         "quiet": True,
         "no_warnings": True,
-        "format": "best[ext=mp4][height<=480]/best[ext=mp4]/best",
+        # Prefer a progressive MP4 stream with iPhone-friendly H.264 video
+        # and AAC audio. Progressive streams avoid separate DASH tracks.
+        "format": (
+            "best[ext=mp4][vcodec^=avc1][acodec^=mp4a][height<=720]/"
+            "best[ext=mp4][vcodec^=avc1][acodec^=mp4a]/"
+            "best[ext=mp4][vcodec!=none][acodec!=none]"
+        ),
+        "format_sort": ["res:720", "vcodec:avc", "acodec:m4a", "ext:mp4"],
     }
     try:
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
             info = ydl.extract_info(video_url, download=False)
-            if info and info.get("url"):
-                return jsonify({"stream_url": info["url"]})
+            if (
+                info and info.get("url")
+                and info.get("vcodec") not in (None, "none")
+                and info.get("acodec") not in (None, "none")
+                and info.get("ext") == "mp4"
+            ):
+                return jsonify({
+                    "stream_url": info["url"],
+                    "ext": info.get("ext"),
+                    "vcodec": info.get("vcodec"),
+                    "acodec": info.get("acodec"),
+                })
+
             formats = (info or {}).get("formats") or []
             muxed = [
                 f for f in formats
-                if f.get("url") and f.get("vcodec") != "none" and f.get("acodec") != "none"
+                if f.get("url")
+                and f.get("vcodec") not in (None, "none")
+                and f.get("acodec") not in (None, "none")
+                and f.get("ext") == "mp4"
             ]
             if muxed:
-                return jsonify({"stream_url": muxed[-1]["url"]})
-            return jsonify({"error": "No iOS-compatible stream found."}), 404
+                # Prefer H.264/AAC, then the highest available resolution.
+                muxed.sort(
+                    key=lambda f: (
+                        str(f.get("vcodec", "")).startswith("avc1"),
+                        str(f.get("acodec", "")).startswith("mp4a"),
+                        f.get("height") or 0,
+                    ),
+                    reverse=True,
+                )
+                chosen = muxed[0]
+                return jsonify({
+                    "stream_url": chosen["url"],
+                    "ext": chosen.get("ext"),
+                    "vcodec": chosen.get("vcodec"),
+                    "acodec": chosen.get("acodec"),
+                })
+            return jsonify({"error": "No MP4 video with audio is available for iPhone playback."}), 404
     except Exception as e:
         return jsonify({"error": str(e)}), 500
 
