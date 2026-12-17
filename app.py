@@ -9,6 +9,7 @@ from flask import Flask, Response, render_template_string, request, jsonify, sen
 
 try:
     import yt_dlp
+    from yt_dlp.networking.impersonate import ImpersonateTarget
     HAS_YTDLP = True
 except Exception:
     HAS_YTDLP = False
@@ -43,7 +44,7 @@ def extract_with_youtube_fallback(url, ydl_opts):
             },
             "retries": 3,
             "fragment_retries": 3,
-            "impersonate": "chrome",
+            "impersonate": ImpersonateTarget(client="chrome"),
         }
         try:
             with yt_dlp.YoutubeDL(fallback_opts) as ydl:
@@ -75,7 +76,7 @@ def download_with_youtube_fallback(url, ydl_opts):
             },
             "retries": 3,
             "fragment_retries": 3,
-            "impersonate": "chrome",
+            "impersonate": ImpersonateTarget(client="chrome"),
         }
         try:
             with yt_dlp.YoutubeDL(fallback_opts) as ydl:
