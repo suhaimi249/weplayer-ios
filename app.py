@@ -52,6 +52,12 @@ def extract_with_youtube_fallback(url, ydl_opts):
                     return info
         except Exception as e:
             last_error = e
+            app.logger.warning(
+                "YouTube extraction failed for player client %s (%s): %s",
+                client,
+                type(e).__name__,
+                str(e) or "no error message",
+            )
     if last_error:
         raise last_error
     return None
@@ -78,6 +84,12 @@ def download_with_youtube_fallback(url, ydl_opts):
                     return ydl.prepare_filename(info)
         except Exception as e:
             last_error = e
+            app.logger.warning(
+                "YouTube download failed for player client %s (%s): %s",
+                client,
+                type(e).__name__,
+                str(e) or "no error message",
+            )
     if last_error:
         raise last_error
     return None
@@ -608,7 +620,11 @@ def api_stream():
             })
         return jsonify({"error": "No MP4 video with audio is available for iPhone playback."}), 404
     except Exception as e:
-        return jsonify({"error": str(e)}), 500
+        app.logger.exception("Failed to prepare YouTube stream")
+        message = str(e).strip() or (
+            f"{type(e).__name__} without an error message; see server logs."
+        )
+        return jsonify({"error": message}), 500
 
 @app.route("/api/stream_proxy")
 def api_stream_proxy():
