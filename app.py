@@ -14,6 +14,16 @@ except Exception:
 
 app = Flask(__name__)
 
+# Render build.sh installs Deno here. yt-dlp uses it to solve YouTube's
+# JavaScript player challenges; yt-dlp[default] supplies matching EJS scripts.
+DENO_PATH = os.environ.get(
+    "DENO_PATH",
+    os.path.join(os.path.dirname(__file__), ".deno", "bin", "deno"),
+)
+YTDLP_JS_OPTS = {
+    "js_runtimes": {"deno": {"path": DENO_PATH}},
+}
+
 HTML_TEMPLATE = """<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -450,7 +460,7 @@ def api_search():
         "skip_download": True,
     }
     try:
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+        with yt_dlp.YoutubeDL({**YTDLP_JS_OPTS, **ydl_opts}) as ydl:
             info = ydl.extract_info(target, download=False)
             entries = info.get("entries", []) if info else []
             results = []
@@ -494,7 +504,7 @@ def api_stream():
         "format_sort": ["res:720", "vcodec:avc", "acodec:m4a", "ext:mp4"],
     }
     try:
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+        with yt_dlp.YoutubeDL({**YTDLP_JS_OPTS, **ydl_opts}) as ydl:
             info = ydl.extract_info(video_url, download=False)
             if (
                 info and info.get("url")
@@ -554,7 +564,7 @@ def api_download():
         "quiet": True,
     }
     try:
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+        with yt_dlp.YoutubeDL({**YTDLP_JS_OPTS, **ydl_opts}) as ydl:
             info = ydl.extract_info(video_url, download=True)
             downloaded_path = ydl.prepare_filename(info)
         return send_file(downloaded_path, as_attachment=True)
