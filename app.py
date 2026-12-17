@@ -4,7 +4,8 @@ import json
 import tempfile
 import urllib.request
 import urllib.parse
-from flask import Flask, render_template_string, request, jsonify, send_file
+import urllib.error
+from flask import Flask, Response, render_template_string, request, jsonify, send_file
 
 try:
     import yt_dlp
@@ -20,9 +21,66 @@ DENO_PATH = os.environ.get(
     "DENO_PATH",
     os.path.join(os.path.dirname(__file__), ".deno", "bin", "deno"),
 )
-YTDLP_JS_OPTS = {
-    "js_runtimes": {"deno": {"path": DENO_PATH}},
-}
+YTDLP_JS_OPTS = (
+    {"js_runtimes": {"deno": {"path": DENO_PATH}}}
+    if os.path.isfile(DENO_PATH)
+    else {}
+)
+
+YOUTUBE_CLIENTS = ("ios", "android", "mweb", "web_safari", "web")
+
+def extract_with_youtube_fallback(url, ydl_opts):
+    """Try alternate YouTube player clients before returning an extraction error."""
+    last_error = None
+    for client in YOUTUBE_CLIENTS:
+        fallback_opts = {
+            **YTDLP_JS_OPTS,
+            **ydl_opts,
+            "extractor_args": {
+                "youtube": {
+                    "player_client": [client],
+                }
+            },
+            "retries": 3,
+            "fragment_retries": 3,
+            "impersonate": "chrome",
+        }
+        try:
+            with yt_dlp.YoutubeDL(fallback_opts) as ydl:
+                info = ydl.extract_info(url, download=ydl_opts.get("download", False))
+                if info:
+                    return info
+        except Exception as e:
+            last_error = e
+    if last_error:
+        raise last_error
+    return None
+
+def download_with_youtube_fallback(url, ydl_opts):
+    last_error = None
+    for client in YOUTUBE_CLIENTS:
+        fallback_opts = {
+            **YTDLP_JS_OPTS,
+            **ydl_opts,
+            "extractor_args": {
+                "youtube": {
+                    "player_client": [client],
+                }
+            },
+            "retries": 3,
+            "fragment_retries": 3,
+            "impersonate": "chrome",
+        }
+        try:
+            with yt_dlp.YoutubeDL(fallback_opts) as ydl:
+                info = ydl.extract_info(url, download=True)
+                if info:
+                    return ydl.prepare_filename(info)
+        except Exception as e:
+            last_error = e
+    if last_error:
+        raise last_error
+    return None
 
 HTML_TEMPLATE = """<!DOCTYPE html>
 <html lang="en">
@@ -413,7 +471,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
           return;
         }
 
-        player.src = data.stream_url;
+        player.src = data.proxy_url || data.stream_url;
         player.load();
         status.textContent = 'Stream loaded. Tap Play in the video controls.';
       } catch (e) {
@@ -460,26 +518,29 @@ def api_search():
         "skip_download": True,
     }
     try:
-        with yt_dlp.YoutubeDL({**YTDLP_JS_OPTS, **ydl_opts}) as ydl:
-            info = ydl.extract_info(target, download=False)
-            entries = info.get("entries", []) if info else []
-            results = []
-            for entry in entries:
-                if not entry:
-                    continue
-                vid_id = entry.get("id", "")
-                url = entry.get("url") or f"https://www.youtube.com/watch?v={vid_id}"
-                if not url.startswith("http"):
-                    url = f"https://www.youtube.com/watch?v={vid_id}"
-                results.append({
-                    "id": vid_id,
-                    "title": entry.get("title", "Untitled"),
-                    "channel": entry.get("uploader") or entry.get("channel") or "YouTube",
-                    "duration": format_duration(entry.get("duration")),
-                    "url": url,
-                    "thumb": f"https://i.ytimg.com/vi/{vid_id}/mqdefault.jpg" if vid_id else "",
-                })
-            return jsonify({"results": results})
+        try:
+            with yt_dlp.YoutubeDL({**YTDLP_JS_OPTS, **ydl_opts}) as ydl:
+                info = ydl.extract_info(target, download=False)
+        except Exception:
+            info = extract_with_youtube_fallback(target, ydl_opts)
+        entries = info.get("entries", []) if info else []
+        results = []
+        for entry in entries:
+            if not entry:
+                continue
+            vid_id = entry.get("id", "")
+            url = entry.get("url") or f"https://www.youtube.com/watch?v={vid_id}"
+            if not url.startswith("http"):
+                url = f"https://www.youtube.com/watch?v={vid_id}"
+            results.append({
+                "id": vid_id,
+                "title": entry.get("title", "Untitled"),
+                "channel": entry.get("uploader") or entry.get("channel") or "YouTube",
+                "duration": format_duration(entry.get("duration")),
+                "url": url,
+                "thumb": f"https://i.ytimg.com/vi/{vid_id}/mqdefault.jpg" if vid_id else "",
+            })
+        return jsonify({"results": results})
     except Exception as e:
         return jsonify({"error": str(e)}), 500
 
@@ -504,49 +565,111 @@ def api_stream():
         "format_sort": ["res:720", "vcodec:avc", "acodec:m4a", "ext:mp4"],
     }
     try:
-        with yt_dlp.YoutubeDL({**YTDLP_JS_OPTS, **ydl_opts}) as ydl:
-            info = ydl.extract_info(video_url, download=False)
-            if (
-                info and info.get("url")
-                and info.get("vcodec") not in (None, "none")
-                and info.get("acodec") not in (None, "none")
-                and info.get("ext") == "mp4"
-            ):
-                return jsonify({
-                    "stream_url": info["url"],
-                    "ext": info.get("ext"),
-                    "vcodec": info.get("vcodec"),
-                    "acodec": info.get("acodec"),
-                })
+        info = extract_with_youtube_fallback(video_url, ydl_opts)
+        if (
+            info and info.get("url")
+            and info.get("vcodec") not in (None, "none")
+            and info.get("acodec") not in (None, "none")
+            and info.get("ext") == "mp4"
+        ):
+            return jsonify({
+                "stream_url": info["url"],
+                "proxy_url": "/api/stream_proxy?url=" + urllib.parse.quote(info["url"], safe=""),
+                "ext": info.get("ext"),
+                "vcodec": info.get("vcodec"),
+                "acodec": info.get("acodec"),
+            })
 
-            formats = (info or {}).get("formats") or []
-            muxed = [
-                f for f in formats
-                if f.get("url")
-                and f.get("vcodec") not in (None, "none")
-                and f.get("acodec") not in (None, "none")
-                and f.get("ext") == "mp4"
-            ]
-            if muxed:
-                # Prefer H.264/AAC, then the highest available resolution.
-                muxed.sort(
-                    key=lambda f: (
-                        str(f.get("vcodec", "")).startswith("avc1"),
-                        str(f.get("acodec", "")).startswith("mp4a"),
-                        f.get("height") or 0,
-                    ),
-                    reverse=True,
-                )
-                chosen = muxed[0]
-                return jsonify({
-                    "stream_url": chosen["url"],
-                    "ext": chosen.get("ext"),
-                    "vcodec": chosen.get("vcodec"),
-                    "acodec": chosen.get("acodec"),
-                })
-            return jsonify({"error": "No MP4 video with audio is available for iPhone playback."}), 404
+        formats = (info or {}).get("formats") or []
+        muxed = [
+            f for f in formats
+            if f.get("url")
+            and f.get("vcodec") not in (None, "none")
+            and f.get("acodec") not in (None, "none")
+            and f.get("ext") == "mp4"
+        ]
+        if muxed:
+            # Prefer H.264/AAC, then the highest available resolution.
+            muxed.sort(
+                key=lambda f: (
+                    str(f.get("vcodec", "")).startswith("avc1"),
+                    str(f.get("acodec", "")).startswith("mp4a"),
+                    f.get("height") or 0,
+                ),
+                reverse=True,
+            )
+            chosen = muxed[0]
+            return jsonify({
+                "stream_url": chosen["url"],
+                "proxy_url": "/api/stream_proxy?url=" + urllib.parse.quote(chosen["url"], safe=""),
+                "ext": chosen.get("ext"),
+                "vcodec": chosen.get("vcodec"),
+                "acodec": chosen.get("acodec"),
+            })
+        return jsonify({"error": "No MP4 video with audio is available for iPhone playback."}), 404
     except Exception as e:
         return jsonify({"error": str(e)}), 500
+
+@app.route("/api/stream_proxy")
+def api_stream_proxy():
+    stream_url = request.args.get("url", "").strip()
+    if not stream_url:
+        return jsonify({"error": "Missing stream URL"}), 400
+
+    try:
+        parsed = urllib.parse.urlparse(stream_url)
+        allowed_host = parsed.scheme == "https" and (
+            parsed.hostname == "googlevideo.com"
+            or (parsed.hostname or "").endswith(".googlevideo.com")
+        )
+        if not allowed_host:
+            return jsonify({"error": "Unsupported stream host"}), 400
+    except ValueError:
+        return jsonify({"error": "Invalid stream URL"}), 400
+
+    upstream_headers = {
+        "User-Agent": request.headers.get(
+            "User-Agent",
+            "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X)",
+        ),
+        "Accept": "*/*",
+    }
+    for header in ("Range", "If-Range"):
+        value = request.headers.get(header)
+        if value:
+            upstream_headers[header] = value
+
+    upstream_request = urllib.request.Request(stream_url, headers=upstream_headers)
+    try:
+        upstream = urllib.request.urlopen(upstream_request, timeout=30)
+    except urllib.error.HTTPError as e:
+        return Response(status=e.code)
+    except urllib.error.URLError:
+        return jsonify({"error": "The upstream video server could not be reached."}), 502
+
+    upstream_headers = dict(upstream.headers.items())
+
+    def generate():
+        try:
+            while True:
+                chunk = upstream.read(64 * 1024)
+                if not chunk:
+                    break
+                yield chunk
+        finally:
+            upstream.close()
+
+    response_headers = {
+        "Accept-Ranges": upstream_headers.get("Accept-Ranges", "bytes"),
+        "Cache-Control": "private, max-age=300",
+    }
+    for header in ("Content-Type", "Content-Length", "Content-Range", "Last-Modified", "ETag"):
+        value = upstream_headers.get(header)
+        if value:
+            response_headers[header] = value
+
+    status = upstream.getcode() or 200
+    return Response(generate(), status=status, headers=response_headers)
 
 @app.route("/api/download")
 def api_download():
@@ -564,9 +687,9 @@ def api_download():
         "quiet": True,
     }
     try:
-        with yt_dlp.YoutubeDL({**YTDLP_JS_OPTS, **ydl_opts}) as ydl:
-            info = ydl.extract_info(video_url, download=True)
-            downloaded_path = ydl.prepare_filename(info)
+        downloaded_path = download_with_youtube_fallback(video_url, ydl_opts)
+        if not downloaded_path or not os.path.exists(downloaded_path):
+            return "Download error: No downloaded file was produced.", 500
         return send_file(downloaded_path, as_attachment=True)
     except Exception as e:
         return f"Download error: {e}", 500
